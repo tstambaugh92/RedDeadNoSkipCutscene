@@ -298,6 +298,38 @@ static void DrawRing(float progress) {
 // RedHook repeats the last frame's drawing until something new is drawn, so draw something invisible.
 static void ClearRing() { DrawRect(0, 0, 0, 0, 0, 0, 0, 0); }
 
+// ---- drawing while paused --------------------------------------------------------------------
+// The game stops presenting frames on the cutscene pause screen, so no prompt can appear there. Its
+// render loop asks a "should drawing be suspended" function every frame; while paused we say no.
+static uint64_t g_pauseOpened;
+static void** g_renderer;  // address of the render manager pointer
+static void** g_app;       // address of the app pointer the function takes
+using SuspendFn = bool (*)(void* app);
+static SuspendFn g_shouldSuspend;
+static std::atomic<uint32_t> g_presents{0}, g_suspendsRefused{0};
+
+static bool HookShouldSuspend(void* app) {
+    const bool suspend = g_shouldSuspend(app);
+    if (!suspend || !g_enabled || GetTickCount64() - g_lastPausedTick > 250) return suspend;
+    g_suspendsRefused++;
+    return false;
+}
+using PresentFn = uint64_t (*)(void*, void*, void*, void*);
+static PresentFn g_present;
+static void** g_presentSlot;
+static uint64_t CountPresent(void* a, void* b, void* c, void* d) {
+    g_presents++;
+    return g_present(a, b, c, d);
+}
+static void LogRendering(uint64_t now) {
+    void* renderer = g_renderer ? *g_renderer : nullptr;
+    void* app = g_app ? *g_app : nullptr;
+    LOG(Log_Info, "Rendering while paused: %u presents in %u ms, suspends refused %u, off=%d window=%d flags=%02x/%02x",
+        g_presents.load(), static_cast<unsigned>(now - g_pauseOpened), g_suspendsRefused.load(),
+        renderer ? At<uint8_t>(renderer, 0x34) : -1, renderer ? At<uint8_t>(renderer, 0x695) : -1,
+        app ? At<uint8_t>(app, 0x12d) : 0, app ? At<uint8_t>(app, 0x12e) : 0);
+}
+
 // ---- hook: per-frame update of the cutscene pause screen -------------------------------------
 static UpdateFn g_originalUpdate;
 static void** g_updateSlot;
@@ -308,6 +340,8 @@ static void HookPausedUpdate(Node* node, float dt) {
     const uint64_t now = GetTickCount64();
     if (now - g_lastPausedTick > 250) {  // not updated recently: the screen was just opened
         g_released = g_popped = false;
+        g_pauseOpened = now;
+        g_presents = g_suspendsRefused = 0;
         g_holdStart = 0;
         // Paused again before an earlier skip took: drop it. A recent one is just a slow frame.
         if (g_pendingUntil && now + kPendingMs > g_pendingUntil + 1000) g_pendingUntil = 0;
@@ -335,6 +369,7 @@ static void HookPausedUpdate(Node* node, float dt) {
             g_answers = 0;
             LOG(Log_Info, "Hold complete, resuming to skip. (%u updates, %u circles drawn, queue %s)", g_updates,
                 g_ringsDrawn, g_drawQueue ? "tracked" : "not tracked");
+            LogRendering(now);
             UiPop("Cutscenes_Paused");
         }
     }
@@ -363,27 +398,27 @@ static void EmitJump(uint8_t* at, const void* to) {  // jmp [rip+0]; dq to
 }
 
 struct Hook { uint8_t* target; uint8_t saved[5], patch[5]; };
-static Hook g_hooks[3];
+static Hook g_hooks[4];
 static int g_hookCount;
 
-// Redirects a native's handler. With `original`, also builds a way to call the unhooked version.
-static bool HookHandler(uint8_t* target, HandlerFn hook, HandlerFn* original) {
-    static constexpr uint8_t kPrologue[5] = {0x48, 0x89, 0x5C, 0x24, 0x10};  // mov [rsp+10h], rbx
+// Redirects a function. With `original`, also builds a way to call the unhooked version.
+// `size` is the length of the whole instructions the 5-byte patch overwrites.
+static bool HookCode(uint8_t* target, void* hook, void** original, const void* prologue, size_t size) {
     if (!target) return false;
     const bool chained = target[0] == 0xE9;  // another mod already hooked it
-    if (original && !chained && memcmp(target, kPrologue, 5)) return false;
+    if (original && !chained && memcmp(target, prologue, size)) return false;
     uint8_t* mem = AllocNear(target);
     if (!mem) return false;
-    EmitJump(mem, reinterpret_cast<void*>(hook));
+    EmitJump(mem, hook);
     if (original) {
         uint8_t* tramp = mem + 0x20;
         if (chained) {
             EmitJump(tramp, Rel(target + 1));
         } else {
-            memcpy(tramp, target, 5);
-            EmitJump(tramp + 5, target + 5);
+            memcpy(tramp, target, size);
+            EmitJump(tramp + size, target + size);
         }
-        *original = reinterpret_cast<HandlerFn>(tramp);
+        *original = tramp;
     }
     Hook& h = g_hooks[g_hookCount];
     h.target = target;
@@ -396,8 +431,14 @@ static bool HookHandler(uint8_t* target, HandlerFn hook, HandlerFn* original) {
     return true;
 }
 
+static bool HookHandler(uint8_t* target, HandlerFn hook, HandlerFn* original) {
+    return HookCode(target, reinterpret_cast<void*>(hook), reinterpret_cast<void**>(original),
+                    "\x48\x89\x5C\x24\x10", 5);  // mov [rsp+10h], rbx
+}
+
 static void Unhook() {
     g_enabled = false;
+    if (g_presentSlot && *g_presentSlot == reinterpret_cast<void*>(&CountPresent)) Write(g_presentSlot, &g_present, 8);
     void* hook = reinterpret_cast<void*>(&HookPausedUpdate);
     if (g_updateSlot && *g_updateSlot == hook) Write(g_updateSlot, &g_originalUpdate, 8);
     while (g_hookCount) {
@@ -457,6 +498,31 @@ static bool Resolve() {
         LOG(Log_Warning, "Cutscene clock not found. Skips in the first 1.5s will be delayed.");
     }
     return true;
+}
+
+// Optional: without this the mod still works, but nothing is drawn while paused.
+static void HookRendering() {
+    const Range text = Section(".text"), rdata = Section(".rdata");
+    // mov rax, [renderer] / jmp / cmp byte [r13+695h], 0 / jne / mov rcx, [app] / call shouldSuspend
+    uint8_t* p = FindBytes(text, "\x41\x80\xBD\x95\x06\0\0\0\x75\x14\x48\x8B\x0D", 13);
+    if (!p || p[17] != 0xE8 || memcmp(p - 12, "\x48\x8B\x05", 3)) return LOG(Log_Warning, "Render switch not found.");
+    g_renderer = reinterpret_cast<void**>(Rel(p - 9));
+    g_app = reinterpret_cast<void**>(Rel(p + 13));
+    if (!HookCode(Rel(p + 18), reinterpret_cast<void*>(&HookShouldSuspend), reinterpret_cast<void**>(&g_shouldSuspend),
+                  "\x48\x83\xEC\x28\x0F\xB6\x81\x2D\x01\0\0", 11))
+        LOG(Log_Warning, "Render switch could not be hooked.");
+
+    // The function around: mov edx, [rbx+70h] / xor esi, esi / movaps xmm6, [rsp+2A0h] / test edx, edx
+    for (Range r = text; (p = FindBytes(r, "\x8B\x53\x70\x33\xF6\x0F\x28\xB4\x24\xA0\x02\0\0\x85\xD2", 15)); r.begin = p + 1) {
+        uint8_t* present = p - 0x15D;
+        void* slot = memcmp(present, "\x48\x8B\xC4", 3) ? nullptr : FindBytes(rdata, &present, 8);
+        if (!slot) continue;
+        g_present = reinterpret_cast<PresentFn>(present);
+        void* hook = reinterpret_cast<void*>(&CountPresent);
+        if (Write(slot, &hook, 8)) g_presentSlot = static_cast<void**>(slot);
+        break;
+    }
+    LOG(g_presentSlot ? Log_Info : Log_Warning, "Present counter %s.", g_presentSlot ? "installed" : "not installed");
 }
 
 static bool HookPauseScreen() {
@@ -532,6 +598,7 @@ static void ScriptMain() {
     }
     while (!HookPauseScreen()) ScriptWait(250);
     FindDrawQueue();
+    HookRendering();
     g_enabled = true;  // only take the button away once the replacement works
     LOG(Log_Info, "Ready. Pause a cutscene and hold accept to skip it.");
     while (true) {
