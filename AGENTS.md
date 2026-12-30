@@ -29,3 +29,13 @@ During a cutscene:
 
 `./build.sh` (needs mingw-w64), then copy `PauseToSkip.red` next to `RDR.exe` in the Steam library's
 `steamapps/common/Red Dead Redemption/`. The mod logs to `RedHook.Log` there, prefixed `[PauseToSkip]`.
+
+## Things learned the hard way
+
+- Scripts, including RedHook's script loop, are frozen while a cutscene is paused. Only UI code runs, so the
+  mod works from the pause screen's update function.
+- RedHook hands queued draws to its renderer when the game's `content/main` script ticks. On the pause screen
+  nothing drawn appears unless we do that hand-over ourselves (`HandOver`).
+- The game still presents frames while paused. The picture looks frozen because the scene is.
+- Buttons added to the game's own `Cutscene_PausedPrompt` never show up. The prompt is drawn through RedHook.
+- Scripts can ignore or miss a single "pressed" answer, so the skip is offered until it takes.

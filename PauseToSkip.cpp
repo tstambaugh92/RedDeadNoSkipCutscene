@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <utility>
+#include <vector>
 
 // RedHook exports MSVC-mangled names, which MinGW can't link against, so look them up at load time.
 enum LogType { Log_Info = 1, Log_Warning, Log_Error };
@@ -43,12 +45,12 @@ static bool ImportRedHook() {
 static constexpr uint64_t kHoldMs = 1000;
 static constexpr uint64_t kPendingMs = 10000;  // a script may be mid-fade or still setting up
 static constexpr const char* kAccept = "@UI.ACCEPT";
-static constexpr const char* kTextKey = "GENERIC_DBUFFER128_0";  // one of the game's writable strings
 
 // The prompt in every language the game ships, in the wording of its own "Hold to..." and "Skip..."
 // strings. The language is recognised by how the game's "Hold to follow rider" line starts.
 static constexpr uint32_t kProbeHash = 0x31d5df80;
-static constexpr struct { const char *probe, *text; } kLanguages[] = {
+struct Language { const char *probe, *text; const wchar_t* font = L"Georgia"; };
+static constexpr Language kLanguages[] = {
     {"Hold to", "Hold to Skip"},                                   // English
     {"Maintenez", "Maintenir pour passer"},                        // French
     {"Halten", "Halten zum Überspringen"},                         // German
@@ -58,42 +60,33 @@ static constexpr struct { const char *probe, *text; } kLanguages[] = {
     {"Segurar", "Segurar para pular"},                             // Portuguese (Brazil)
     {"Przytrzymaj", "Przytrzymaj, by pominąć"},                    // Polish
     {"Следовать", "Пропустить (удерживать)"},                      // Russian
-    {"押したまま", "長押しでスキップ"},                            // Japanese
-    {"기수", "건너뛰기(누르고 있기)"},                             // Korean
-    {"按住跟隨", "按住跳過"},                                      // Chinese (Traditional)
-    {"按住以跟随", "按住跳过"},                                    // Chinese (Simplified)
+    {"押したまま", "長押しでスキップ", L"Yu Gothic UI"},  // Japanese
+    {"기수", "건너뛰기(누르고 있기)", L"Malgun Gothic"},  // Korean
+    {"按住跟隨", "按住跳過", L"Microsoft JhengHei"},  // Chinese (Traditional)
+    {"按住以跟随", "按住跳过", L"Microsoft YaHei"},  // Chinese (Simplified)
 };
 
 // ---- natives ---------------------------------------------------------------------------------
-static uint64_t Native(uint32_t hash, int argc, uint64_t a, uint64_t b = 0) {
+static uint64_t Native(uint32_t hash, int argc, uint64_t a) {
     NativeInit(hash);
-    const uint64_t args[] = {a, b};
-    for (int i = 0; i < argc; i++) NativePush64(args[i]);
+    if (argc) NativePush64(a);
     uint64_t* result = NativeCall();
     return result ? *result : 0;
 }
 static uint64_t P(const char* s) { return reinterpret_cast<uint64_t>(s); }
 static void UiPop(const char* state) { Native(0xBEE5CF6C, 1, P(state)); }
-static void UiSetString(const char* key, const char* text) { Native(0xE457546C, 2, P(key), P(text)); }
 
 // ---- game UI objects -------------------------------------------------------------------------
 struct Node { void** vt; };
 template <class T> static T& At(void* p, size_t off) { return *reinterpret_cast<T*>(static_cast<char*>(p) + off); }
-static Node* FirstChild(Node* n) { return At<Node*>(n, 0x30); }
-static Node* Next(Node* n) { return At<Node*>(n, 0x18); }
 
 using FindFn = Node* (*)(void* root, const char* name);
-using CreateFn = Node* (*)(void* factory, const char* cls);
-using InitFn = void (*)(Node*);
-using SetPropFn = bool (*)(Node*, const char* key, const char* value);
-using AddChildFn = void (*)(Node*, Node*);
 using IsActiveFn = bool (*)(Node*, bool);
 using GetTextFn = const char* (*)(void* strings, uint32_t hash);
 using UpdateFn = void (*)(Node*, float);
-static constexpr size_t kInit = 0x8 / 8, kIsActive = 0xd8 / 8, kUpdate = 0x1a0 / 8, kAddChild = 0x1e8 / 8, kSetProp = 0x2c0 / 8;
+static constexpr size_t kIsActive = 0xd8 / 8, kUpdate = 0x1a0 / 8;
 
 static void** g_uiManager;  // address of the game's UI manager pointer
-static void** g_uiFactory;  // address of the game's UI class factory pointer
 static FindFn g_find;
 static void** g_strings;  // address of the game's string table pointer
 static GetTextFn g_getText;
@@ -227,29 +220,35 @@ static void HookTime(NativeContext* ctx) {
     memcpy(ctx->result, &time, 4);
 }
 
-// ---- hold ring -------------------------------------------------------------------------------
-// Drawn as anti-aliased pixel runs, so the mod needs no image files. RedHook takes rects by centre,
-// in 0..1 screen coordinates.
+// ---- prompt ----------------------------------------------------------------------------------
+// "(A) Hold to Skip", with a ring around the A that fills during the hold. It is rasterised here and
+// drawn as runs of equal pixels, so the mod needs no image or font files. RedHook takes rects by
+// centre, in 0..1 screen coordinates.
 //
-// RedHook queues draws until the next presented frame. The paused game can update more often than it
-// presents, and a ring is ~800 draws, so only queue one once the last was picked up.
-struct DrawQueue { char *begin, *end; };
-static DrawQueue* g_drawQueue;  // null: RedHook changed, fall back to limiting by time
-static uint32_t g_updates, g_ringsDrawn;
+// RedHook queues draws and hands the queue to its renderer when the game's main script ticks. That
+// script is frozen on the pause screen, so we do the hand-over ourselves.
+struct DrawList { char *begin, *end, *capacity; };
+struct DrawQueue { DrawList queued, ready, last; };  // followed at +50h by the std::mutex guarding it
+static DrawQueue* g_drawQueue;
+static int (*MtxLock)(void*);
+static int (*MtxUnlock)(void*);
+static bool g_promptShown;
 
 static void FindDrawQueue() {
     auto* code = reinterpret_cast<uint8_t*>(DrawRect);  // ... lea rcx, [rax-58h] / call getter / nop / mov rsi, [rax]
-    if (memcmp(code + 0x33, "\x48\x8D\x48\xA8\xE8", 5) || memcmp(code + 0x3C, "\x90\x48\x8B\x30", 4)) return;
+    HMODULE crt = GetModuleHandleW(L"MSVCP140.dll");
+    if (!crt || !Import(crt, MtxLock, "_Mtx_lock") || !Import(crt, MtxUnlock, "_Mtx_unlock") ||
+        memcmp(code + 0x33, "\x48\x8D\x48\xA8\xE8", 5) || memcmp(code + 0x3C, "\x90\x48\x8B\x30", 4))
+        return LOG(Log_Warning, "Unknown RedHook version. The pause screen will show no prompt.");
     static void* owner[2];  // a shared_ptr, kept for the life of the process
     reinterpret_cast<void* (*)(void*)>(Rel(code + 0x38))(owner);
     g_drawQueue = static_cast<DrawQueue*>(owner[0]);
 }
-static bool ReadyToDraw() {
-    static uint64_t last;
-    const uint64_t now = GetTickCount64();
-    if (g_drawQueue ? g_drawQueue->begin != g_drawQueue->end : now - last < 16) return false;
-    last = now;
-    return true;
+static void HandOver() {
+    void* mutex = reinterpret_cast<char*>(g_drawQueue) + 0x50;
+    if (MtxLock(mutex)) return;
+    std::swap(g_drawQueue->queued, g_drawQueue->ready);
+    MtxUnlock(mutex);
 }
 
 static bool ScreenSize(int& w, int& h) {
@@ -263,71 +262,130 @@ static bool ScreenSize(int& w, int& h) {
     return w > 0 && h > 0;
 }
 
-static void DrawRing(float progress) {
-    int sw, sh;
-    if (!ScreenSize(sw, sh)) return;
-    const float radius = std::max(12.0f, sh * 0.026f), half = radius * 0.13f;
-    const int cx = sw / 2, cy = static_cast<int>(sh * 0.84f);
-    const int extent = static_cast<int>(radius + half * 3) + 2;
-    const auto edge = [](float d) { return std::clamp(d + 0.5f, 0.0f, 1.0f); };
+// A line of text as 0..16 opacity per pixel.
+struct TextImage { int w = 0, h = 0; std::vector<uint8_t> pixels; };
+// Empty if no font can show all of it.
+static TextImage RasterText(const Language& language, const char* utf8, int height, int weight) {
+    TextImage image;
+    wchar_t text[128];
+    const int length = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, text, 128) - 1;
+    if (length <= 0) return image;
+    const int margin = height / 8;  // glyphs can reach past the measured width
+    HDC dc = CreateCompatibleDC(nullptr);
+    HGDIOBJ oldFont = nullptr;
+    HFONT font = nullptr;
+    SIZE size = {};
+    // The later ones are for Proton, which has fewer fonts than Windows.
+    for (const wchar_t* name : {language.font, L"Microsoft YaHei", L"Malgun Gothic", L"MS Gothic"}) {
+        HFONT next = CreateFontW(-height, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, name);
+        HGDIOBJ previous = SelectObject(dc, next);
+        if (font) DeleteObject(font);
+        else oldFont = previous;
+        font = next;
+        WORD glyphs[128];
+        if (GetGlyphIndicesW(dc, text, length, glyphs, GGI_MARK_NONEXISTING_GLYPHS) == DWORD(length) &&
+            std::none_of(glyphs, glyphs + length, [](WORD g) { return g == 0xffff; })) {
+            GetTextExtentPoint32W(dc, text, length, &size);
+            size.cx += margin * 2;
+            break;
+        }
+    }
+    BITMAPINFO info = {};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+    void* bits = nullptr;
+    if (HBITMAP bitmap = size.cx > 0 && size.cy > 0 ? CreateDIBSection(dc, &info, 0, &bits, nullptr, 0) : nullptr) {
+        HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        TextOutW(dc, margin, 0, text, length);
+        GdiFlush();
+        image.w = size.cx, image.h = size.cy;
+        image.pixels.resize(size_t(image.w) * image.h);
+        for (size_t i = 0; i < image.pixels.size(); i++)
+            image.pixels[i] = ((static_cast<uint32_t*>(bits)[i] >> 8 & 0xff) * 16 + 127) / 255;
+        SelectObject(dc, oldBitmap);
+        DeleteObject(bitmap);
+    }
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+    DeleteDC(dc);
+    return image;
+}
 
-    // Shade 0..16 is the light ring's opacity; the dark backing keeps it readable on bright scenes.
-    const auto shade = [&](int px, int py) {
-        const float x = px + 0.5f, y = py + 0.5f, dist = std::sqrt(x * x + y * y);
-        const float ring = edge(half - std::fabs(dist - radius));
-        const float backing = edge(radius + half * 3 - dist);
-        float turn = std::atan2(x, -y) / 6.2831853f;  // 0 at the top, clockwise
-        if (turn < 0) turn += 1;
-        const float filled = progress >= 1 ? 1 : edge((progress - turn) * 6.2831853f * dist);
-        const int light = static_cast<int>(std::lround(ring * (0.25f + 0.75f * filled) * 16));
-        return light << 8 | static_cast<int>(std::lround(backing * 16));
-    };
-    for (int y = -extent; y < extent; y++)
-        for (int x = -extent, end; x < extent; x = end) {
-            const int v = shade(x, y);
-            for (end = x + 1; end < extent && shade(end, y) == v;) end++;
-            const float light = (v >> 8) / 16.0f, dark = (v & 0xff) / 16.0f * 0.45f;
-            const float alpha = light + dark * (1 - light);
-            if (alpha <= 0) continue;
-            const float k = light / alpha;
-            DrawRect((cx + (x + end) * 0.5f) / sw, (cy + y + 0.5f) / sh, float(end - x) / sw, 1.0f / sh,
-                     static_cast<int>(240 * k), static_cast<int>(230 * k), static_cast<int>(210 * k),
-                     static_cast<int>(alpha * 255));
+// Draws a w*h block of 0..16 opacities at x, y, one rect per run of equal pixels.
+template <class Shade> static void DrawRuns(int x, int y, int w, int h, int sw, int sh, int r, int g, int b, Shade shade) {
+    for (int row = 0; row < h; row++)
+        for (int from = 0, to; from < w; from = to) {
+            const int level = shade(from, row);
+            for (to = from + 1; to < w && shade(to, row) == level;) to++;
+            if (level > 0)
+                DrawRect((x + (from + to) * 0.5f) / sw, (y + row + 0.5f) / sh, float(to - from) / sw, 1.0f / sh,
+                         r, g, b, level * 255 / 16);
         }
 }
-// RedHook repeats the last frame's drawing until something new is drawn, so draw something invisible.
-static void ClearRing() { DrawRect(0, 0, 0, 0, 0, 0, 0, 0); }
-
-// ---- drawing while paused --------------------------------------------------------------------
-// The game stops presenting frames on the cutscene pause screen, so no prompt can appear there. Its
-// render loop asks a "should drawing be suspended" function every frame; while paused we say no.
-static uint64_t g_pauseOpened;
-static void** g_renderer;  // address of the render manager pointer
-static void** g_app;       // address of the app pointer the function takes
-using SuspendFn = bool (*)(void* app);
-static SuspendFn g_shouldSuspend;
-static std::atomic<uint32_t> g_presents{0}, g_suspendsRefused{0};
-
-static bool HookShouldSuspend(void* app) {
-    const bool suspend = g_shouldSuspend(app);
-    if (!suspend || !g_enabled || GetTickCount64() - g_lastPausedTick > 250) return suspend;
-    g_suspendsRefused++;
-    return false;
+static void DrawTextImage(const TextImage& t, int x, int y, int sw, int sh) {
+    DrawRuns(x, y, t.w, t.h, sw, sh, 240, 230, 210, [&](int px, int py) { return t.pixels[size_t(py) * t.w + px]; });
 }
-using PresentFn = uint64_t (*)(void*, void*, void*, void*);
-static PresentFn g_present;
-static void** g_presentSlot;
-static uint64_t CountPresent(void* a, void* b, void* c, void* d) {
-    g_presents++;
-    return g_present(a, b, c, d);
+
+static const Language& GameLanguage();
+
+static void DrawPrompt(float progress) {
+    int sw, sh;
+    if (!ScreenSize(sw, sh)) return;
+    static int rasterHeight;
+    static TextImage label, letter;
+    if (rasterHeight != sh) {
+        rasterHeight = sh;
+        const Language& language = GameLanguage();
+        const int size = std::max(14, sh * 30 / 1080);
+        label = RasterText(language, language.text, size, FW_NORMAL);
+        if (!label.w) {
+            LOG(Log_Warning, "No font for this language. Showing the prompt in English.");
+            label = RasterText(kLanguages[0], kLanguages[0].text, size, FW_NORMAL);
+        }
+        letter = RasterText(kLanguages[0], "A", std::max(12, sh * 28 / 1080), FW_BOLD);
+    }
+    const float radius = std::max(12.0f, sh * 0.024f), half = radius * 0.12f;
+    const int extent = static_cast<int>(radius + half) + 2, pad = extent * 2 / 5, gap = extent / 2;
+    const int height = (extent + pad) * 2, width = height + gap + label.w + pad * 2;
+    const int left = (sw - width) / 2, top = static_cast<int>(sh * 0.86f) - height / 2;
+    const int cx = left + height / 2, cy = top + height / 2;
+    const auto edge = [](float d) { return std::clamp(d + 0.5f, 0.0f, 1.0f); };
+
+    // A dark pill behind it all keeps it readable on bright scenes.
+    for (int row = 0; row < height; row++) {
+        const float dy = row + 0.5f - height * 0.5f;
+        const int inset = static_cast<int>(height * 0.5f - std::sqrt(height * height * 0.25f - dy * dy));
+        DrawRect((left + width * 0.5f) / sw, (top + row + 0.5f) / sh, float(width - inset * 2) / sw, 1.0f / sh, 0, 0, 0, 130);
+    }
+    DrawRuns(cx - extent, cy - extent, extent * 2, extent * 2, sw, sh, 240, 230, 210, [&](int px, int py) {
+        const float x = px + 0.5f - extent, y = py + 0.5f - extent, dist = std::sqrt(x * x + y * y);
+        float turn = std::atan2(x, -y) / 6.2831853f;  // 0 at the top, clockwise
+        if (turn < 0) turn += 1;
+        const float filled = progress >= 1 ? 1 : progress <= 0 ? 0 : edge((progress - turn) * 6.2831853f * dist);
+        return static_cast<int>(std::lround(edge(half - std::fabs(dist - radius)) * (0.25f + 0.75f * filled) * 16));
+    });
+    DrawTextImage(letter, cx - letter.w / 2, cy - letter.h / 2, sw, sh);
+    DrawTextImage(label, left + height + gap, cy - label.h / 2, sw, sh);
 }
-static void LogRendering(uint64_t now) {
-    void* renderer = g_renderer ? *g_renderer : nullptr;
-    void* app = g_app ? *g_app : nullptr;
-    LOG(Log_Info, "Rendering while paused: %u presents in %u ms, suspends refused %u, off=%d window=%d flags=%02x/%02x",
-        g_presents.load(), static_cast<unsigned>(now - g_pauseOpened), g_suspendsRefused.load(),
-        renderer ? At<uint8_t>(renderer, 0x34) : -1, renderer ? At<uint8_t>(renderer, 0x695) : -1,
-        app ? At<uint8_t>(app, 0x12d) : 0, app ? At<uint8_t>(app, 0x12e) : 0);
+
+// Called every update of the pause screen.
+static void ShowPrompt(float progress) {
+    static uint64_t drawnAt;
+    static float drawn;
+    if (!g_drawQueue || g_drawQueue->ready.begin != g_drawQueue->ready.end) return;  // last one not on screen yet
+    const uint64_t now = GetTickCount64();
+    // RedHook repeats the last drawing for 30 frames, so an unchanged prompt needs little redrawing.
+    if (g_promptShown && drawn == progress && now - drawnAt < 60) return;
+    DrawPrompt(progress);
+    HandOver();
+    drawnAt = GetTickCount64(), drawn = progress;
+    g_promptShown = true;
+}
+// Called from our script, so not while paused. Something invisible replaces the repeated prompt.
+static void HidePrompt() {
+    if (g_promptShown) DrawRect(0, 0, 0, 0, 0, 0, 0, 0);
+    g_promptShown = false;
 }
 
 // ---- hook: per-frame update of the cutscene pause screen -------------------------------------
@@ -340,8 +398,6 @@ static void HookPausedUpdate(Node* node, float dt) {
     const uint64_t now = GetTickCount64();
     if (now - g_lastPausedTick > 250) {  // not updated recently: the screen was just opened
         g_released = g_popped = false;
-        g_pauseOpened = now;
-        g_presents = g_suspendsRefused = 0;
         g_holdStart = 0;
         // Paused again before an earlier skip took: drop it. A recent one is just a slow frame.
         if (g_pendingUntil && now + kPendingMs > g_pendingUntil + 1000) g_pendingUntil = 0;
@@ -351,27 +407,17 @@ static void HookPausedUpdate(Node* node, float dt) {
     if (g_popped) return;
     if (!AcceptDown()) {
         g_released = true;
-        if (g_holdStart) ClearRing();
         g_holdStart = 0;
-    } else if (g_released) {
-        if (!g_holdStart) {
-            g_holdStart = now;
-            g_updates = g_ringsDrawn = 0;
-        }
-        g_updates++;
-        if (ReadyToDraw()) {
-            g_ringsDrawn++;
-            DrawRing(std::min(1.0f, float(now - g_holdStart) / kHoldMs));
-        }
-        if (now - g_holdStart >= kHoldMs) {
-            g_popped = true;
-            g_pendingUntil = now + kPendingMs;
-            g_answers = 0;
-            LOG(Log_Info, "Hold complete, resuming to skip. (%u updates, %u circles drawn, queue %s)", g_updates,
-                g_ringsDrawn, g_drawQueue ? "tracked" : "not tracked");
-            LogRendering(now);
-            UiPop("Cutscenes_Paused");
-        }
+    } else if (g_released && !g_holdStart) {
+        g_holdStart = now;
+    }
+    ShowPrompt(g_holdStart ? std::min(1.0f, float(now - g_holdStart) / kHoldMs) : 0);
+    if (g_holdStart && now - g_holdStart >= kHoldMs) {
+        g_popped = true;
+        g_pendingUntil = now + kPendingMs;
+        g_answers = 0;
+        LOG(Log_Info, "Hold complete, resuming to skip.");
+        UiPop("Cutscenes_Paused");
     }
 }
 
@@ -398,7 +444,7 @@ static void EmitJump(uint8_t* at, const void* to) {  // jmp [rip+0]; dq to
 }
 
 struct Hook { uint8_t* target; uint8_t saved[5], patch[5]; };
-static Hook g_hooks[4];
+static Hook g_hooks[3];
 static int g_hookCount;
 
 // Redirects a function. With `original`, also builds a way to call the unhooked version.
@@ -438,7 +484,6 @@ static bool HookHandler(uint8_t* target, HandlerFn hook, HandlerFn* original) {
 
 static void Unhook() {
     g_enabled = false;
-    if (g_presentSlot && *g_presentSlot == reinterpret_cast<void*>(&CountPresent)) Write(g_presentSlot, &g_present, 8);
     void* hook = reinterpret_cast<void*>(&HookPausedUpdate);
     if (g_updateSlot && *g_updateSlot == hook) Write(g_updateSlot, &g_originalUpdate, 8);
     while (g_hookCount) {
@@ -460,16 +505,6 @@ static bool Resolve() {
         return LOG(Log_Error, "UI manager not found."), false;
     g_uiManager = reinterpret_cast<void**>(Rel(down + 0x29));
     g_find = reinterpret_cast<FindFn>(Rel(down + 0x49));
-
-    // mov rcx, [factory] / lea rdx, "UIButton"
-    uint8_t* name = FindBytes(rdata, "\0UIButton", 10);
-    for (Range r = text; name && !g_uiFactory;) {
-        uint8_t* p = FindBytes(r, "\x48\x8B\x0D", 3);
-        if (!p || p + 14 > text.end) break;
-        if (!memcmp(p + 7, "\x48\x8D\x15", 3) && Rel(p + 10) == name + 1) g_uiFactory = reinterpret_cast<void**>(Rel(p + 3));
-        r.begin = p + 1;
-    }
-    if (!g_uiFactory) return LOG(Log_Error, "UI factory not found."), false;
 
     // Text lookup: lea rcx, "Common_Null" / ...hash it... / mov rcx, [strings] / imul edx, eax, 8001h / call
     for (Range r = text; uint8_t* p = FindBytes(r, "\x69\xD0\x01\x80\0\0\xE8", 7); r.begin = p + 1)
@@ -500,31 +535,6 @@ static bool Resolve() {
     return true;
 }
 
-// Optional: without this the mod still works, but nothing is drawn while paused.
-static void HookRendering() {
-    const Range text = Section(".text"), rdata = Section(".rdata");
-    // mov rax, [renderer] / jmp / cmp byte [r13+695h], 0 / jne / mov rcx, [app] / call shouldSuspend
-    uint8_t* p = FindBytes(text, "\x41\x80\xBD\x95\x06\0\0\0\x75\x14\x48\x8B\x0D", 13);
-    if (!p || p[17] != 0xE8 || memcmp(p - 12, "\x48\x8B\x05", 3)) return LOG(Log_Warning, "Render switch not found.");
-    g_renderer = reinterpret_cast<void**>(Rel(p - 9));
-    g_app = reinterpret_cast<void**>(Rel(p + 13));
-    if (!HookCode(Rel(p + 18), reinterpret_cast<void*>(&HookShouldSuspend), reinterpret_cast<void**>(&g_shouldSuspend),
-                  "\x48\x83\xEC\x28\x0F\xB6\x81\x2D\x01\0\0", 11))
-        LOG(Log_Warning, "Render switch could not be hooked.");
-
-    // The function around: mov edx, [rbx+70h] / xor esi, esi / movaps xmm6, [rsp+2A0h] / test edx, edx
-    for (Range r = text; (p = FindBytes(r, "\x8B\x53\x70\x33\xF6\x0F\x28\xB4\x24\xA0\x02\0\0\x85\xD2", 15)); r.begin = p + 1) {
-        uint8_t* present = p - 0x15D;
-        void* slot = memcmp(present, "\x48\x8B\xC4", 3) ? nullptr : FindBytes(rdata, &present, 8);
-        if (!slot) continue;
-        g_present = reinterpret_cast<PresentFn>(present);
-        void* hook = reinterpret_cast<void*>(&CountPresent);
-        if (Write(slot, &hook, 8)) g_presentSlot = static_cast<void**>(slot);
-        break;
-    }
-    LOG(g_presentSlot ? Log_Info : Log_Warning, "Present counter %s.", g_presentSlot ? "installed" : "not installed");
-}
-
 static bool HookPauseScreen() {
     Node* paused = FindUi("Cutscenes_Paused");
     if (!paused) return false;
@@ -537,34 +547,13 @@ static bool HookPauseScreen() {
     return true;
 }
 
-static const char* PromptText() {
-    static const char* text;
-    if (text) return text;
+static const Language& GameLanguage() {
     const char* probe = g_getText && *g_strings ? g_getText(*g_strings, kProbeHash) : nullptr;
-    if (!probe) return kLanguages[0].text;
-    for (auto& l : kLanguages)
-        if (!strncmp(probe, l.probe, strlen(l.probe))) text = l.text;
-    LOG(text ? Log_Info : Log_Warning, "Game text \"%s\", prompt \"%s\".", probe, text ? text : "Hold to Skip");
-    return text ? text : text = kLanguages[0].text;
-}
-
-// Adds our button next to the stock "Continue" one. The game rebuilds its UI at times, so re-check.
-static void EnsureButton() {
-    static Node* ours;
-    Node* strip = FindUi("Cutscene_PausedPrompt");
-    if (!strip || !FirstChild(strip)) return;
-    for (Node* n = FirstChild(strip); n; n = Next(n))
-        if (n == ours) return;
-    void* factory = *g_uiFactory;
-    if (!factory) return;
-    Node* button = (*reinterpret_cast<CreateFn**>(factory))[1](factory, "UIButton");
-    if (!button) return;
-    ours = button;
-    reinterpret_cast<InitFn>(button->vt[kInit])(button);
-    reinterpret_cast<SetPropFn>(button->vt[kSetProp])(button, "icon", "{@UI.ACCEPT}");
-    reinterpret_cast<SetPropFn>(button->vt[kSetProp])(button, "text", kTextKey);
-    reinterpret_cast<AddChildFn>(strip->vt[kAddChild])(strip, button);
-    LOG(Log_Info, "Added the skip prompt to the cutscene pause screen.");
+    if (probe)
+        for (auto& l : kLanguages)
+            if (!strncmp(probe, l.probe, strlen(l.probe))) return l;
+    LOG(Log_Warning, "Game language not recognised (\"%s\"). Showing the prompt in English.", probe ? probe : "");
+    return kLanguages[0];
 }
 
 // Ends a skip request once the skip took: the scene fades out or its screen goes away.
@@ -598,12 +587,10 @@ static void ScriptMain() {
     }
     while (!HookPauseScreen()) ScriptWait(250);
     FindDrawQueue();
-    HookRendering();
     g_enabled = true;  // only take the button away once the replacement works
     LOG(Log_Info, "Ready. Pause a cutscene and hold accept to skip it.");
     while (true) {
-        EnsureButton();
-        if (CutsceneActive()) UiSetString(kTextKey, PromptText());
+        HidePrompt();
         WatchSkip();
         ScriptWait(g_pendingUntil ? 0 : 100);
     }
