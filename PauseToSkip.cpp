@@ -220,8 +220,96 @@ static void HookTime(NativeContext* ctx) {
     memcpy(ctx->result, &time, 4);
 }
 
+// ---- button icons ----------------------------------------------------------------------------
+// The game's own prompt icons, read from its files at run time: 80x80 sprites on uncompressed sheets.
+using OpenFn = void* (*)(void* unused, const char* path, const char* extension, bool, bool readOnly);
+using ReadFn = int (*)(void* stream, void* buffer, int size);
+using CloseFn = int (*)(void* stream);
+static OpenFn g_open;
+static ReadFn g_read;
+static CloseFn g_close;
+static HandlerFn g_usingKeyboard;  // the script native the game keeps up to date for its own prompts
+
+static constexpr int kIconSize = 80;
+struct Icon { bool loaded = false; uint8_t rgba[kIconSize * kIconSize * 4]; };
+static Icon g_padIcon, g_keyIcon;
+
+static bool ReadAll(void* stream, void* buffer, int size) {
+    for (int done = 0; done < size;) {
+        const int got = g_read(stream, static_cast<char*>(buffer) + done, size - done);
+        if (got <= 0) return false;
+        done += got;
+    }
+    return true;
+}
+static void LoadIcon(Icon& icon, const char* path, uint32_t sheetWidth, uint32_t sheetHeight, int left, int top) {
+    void* stream = g_open ? g_open(nullptr, path, "dds", false, true) : nullptr;
+    if (!stream) return LOG(Log_Warning, "Icon sheet %s not found.", path);
+    uint32_t header[32];  // DDS: [3] height, [4] width, [21] format, [22] bits per pixel, [23] red mask
+    const bool known = ReadAll(stream, header, sizeof header) && header[0] == 0x20534444 && header[3] == sheetHeight &&
+                       header[4] == sheetWidth && header[21] == 0 && header[22] == 32;
+    if (known) {
+        const bool bgr = header[23] == 0xff0000;
+        std::vector<uint8_t> row(sheetWidth * 4);
+        bool ok = true;
+        for (int y = 0; ok && y < top + kIconSize; y++) {
+            ok = ReadAll(stream, row.data(), row.size());
+            if (y < top) continue;
+            uint8_t* out = icon.rgba + (y - top) * kIconSize * 4;
+            memcpy(out, row.data() + left * 4, kIconSize * 4);
+            for (int x = 0; bgr && x < kIconSize; x++) std::swap(out[x * 4], out[x * 4 + 2]);
+        }
+        icon.loaded = ok;
+    }
+    g_close(stream);
+    LOG(icon.loaded ? Log_Info : Log_Warning, "Icon sheet %s %s.", path, icon.loaded ? "loaded" : "has an unknown format");
+}
+static void LoadIcons() {
+    LoadIcon(g_padIcon, "$/fonts/packed/PCControllerUIPrompts", 256, 1024, 2, 2);   // Button_A
+    LoadIcon(g_keyIcon, "$/fonts/packed/PCKeyboardUIPrompts", 1024, 2048, 2, 674);  // Enter
+}
+static bool UsingKeyboard() {
+    if (!g_usingKeyboard || !g_keyIcon.loaded) return false;
+    uint32_t result = 0;
+    uint64_t args[] = {0};
+    NativeContext ctx{&result, 1, 0, args};
+    g_usingKeyboard(&ctx);
+    return result != 0;
+}
+
+// An icon scaled to size*size. Colours are rounded a little so that equal pixels form longer runs.
+struct ScaledIcon { int size = 0; std::vector<uint32_t> pixels; };  // 0xAARRGGBB
+static ScaledIcon ScaleIcon(const Icon& icon, int size) {
+    ScaledIcon scaled{size, std::vector<uint32_t>(size_t(size) * size)};
+    constexpr int kSamples = 4;
+    for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++) {
+            float sum[4] = {};  // colour weighted by alpha
+            for (int i = 0; i < kSamples * kSamples; i++) {
+                const float u = (x + (i % kSamples + 0.5f) / kSamples) * kIconSize / size - 0.5f;
+                const float v = (y + (i / kSamples + 0.5f) / kSamples) * kIconSize / size - 0.5f;
+                const int u0 = static_cast<int>(std::floor(u)), v0 = static_cast<int>(std::floor(v));
+                for (int corner = 0; corner < 4; corner++) {
+                    const int px = std::clamp(u0 + (corner & 1), 0, kIconSize - 1);
+                    const int py = std::clamp(v0 + (corner >> 1), 0, kIconSize - 1);
+                    const float weight = (corner & 1 ? u - u0 : 1 - (u - u0)) * (corner >> 1 ? v - v0 : 1 - (v - v0));
+                    const uint8_t* texel = icon.rgba + (py * kIconSize + px) * 4;
+                    const float alpha = texel[3] * weight;
+                    for (int c = 0; c < 3; c++) sum[c] += texel[c] * alpha;
+                    sum[3] += alpha;
+                }
+            }
+            const auto round = [](float value) { return std::min(255u, static_cast<uint32_t>(value / 12 + 0.5f) * 12); };
+            const uint32_t alpha = round(sum[3] / (kSamples * kSamples));
+            if (alpha)
+                scaled.pixels[size_t(y) * size + x] =
+                    alpha << 24 | round(sum[0] / sum[3]) << 16 | round(sum[1] / sum[3]) << 8 | round(sum[2] / sum[3]);
+        }
+    return scaled;
+}
+
 // ---- prompt ----------------------------------------------------------------------------------
-// "(A) Hold to Skip", with a ring around the A that fills during the hold. It is rasterised here and
+// "(A) Hold to Skip", with a ring around the button icon that fills during the hold. It is rasterised here and
 // drawn as runs of equal pixels, so the mod needs no image or font files. RedHook takes rects by
 // centre, in 0..1 screen coordinates.
 //
@@ -329,13 +417,29 @@ static void DrawTextImage(const TextImage& t, int x, int y, int sw, int sh) {
 
 static const Language& GameLanguage();
 
-static void DrawPrompt(float progress) {
+static void DrawIcon(const ScaledIcon& icon, int x, int y, int sw, int sh) {
+    for (int row = 0; row < icon.size; row++)
+        for (int from = 0, to; from < icon.size; from = to) {
+            const uint32_t* line = &icon.pixels[size_t(row) * icon.size];
+            for (to = from + 1; to < icon.size && line[to] == line[from];) to++;
+            if (const uint32_t c = line[from])
+                DrawRect((x + (from + to) * 0.5f) / sw, (y + row + 0.5f) / sh, float(to - from) / sw, 1.0f / sh,
+                         c >> 16 & 0xff, c >> 8 & 0xff, c & 0xff, c >> 24);
+        }
+}
+
+static void DrawPrompt(float progress, bool keyboard) {
     int sw, sh;
     if (!ScreenSize(sw, sh)) return;
     static int rasterHeight;
     static TextImage label, letter;
+    static ScaledIcon pad, key;
+    const float radius = std::max(14.0f, sh * 0.027f), half = radius * 0.1f;
     if (rasterHeight != sh) {
         rasterHeight = sh;
+        const int iconSize = static_cast<int>((radius - half * 2.5f) * 2);
+        if (g_padIcon.loaded) pad = ScaleIcon(g_padIcon, iconSize);
+        if (g_keyIcon.loaded) key = ScaleIcon(g_keyIcon, iconSize);
         const Language& language = GameLanguage();
         const int size = std::max(14, sh * 30 / 1080);
         label = RasterText(language, language.text, size, FW_NORMAL);
@@ -345,9 +449,8 @@ static void DrawPrompt(float progress) {
         }
         letter = RasterText(kLanguages[0], "A", std::max(12, sh * 28 / 1080), FW_BOLD);
     }
-    const float radius = std::max(12.0f, sh * 0.024f), half = radius * 0.12f;
-    const int extent = static_cast<int>(radius + half) + 2, pad = extent * 2 / 5, gap = extent / 2;
-    const int height = (extent + pad) * 2, width = height + gap + label.w + pad * 2;
+    const int extent = static_cast<int>(radius + half) + 2, margin = extent * 2 / 5, gap = extent / 2;
+    const int height = (extent + margin) * 2, width = height + gap + label.w + margin * 2;
     const int left = (sw - width) / 2, top = static_cast<int>(sh * 0.86f) - height / 2;
     const int cx = left + height / 2, cy = top + height / 2;
     const auto edge = [](float d) { return std::clamp(d + 0.5f, 0.0f, 1.0f); };
@@ -360,12 +463,18 @@ static void DrawPrompt(float progress) {
     }
     DrawRuns(cx - extent, cy - extent, extent * 2, extent * 2, sw, sh, 240, 230, 210, [&](int px, int py) {
         const float x = px + 0.5f - extent, y = py + 0.5f - extent, dist = std::sqrt(x * x + y * y);
+        // Distance from the ring's centre line: a circle, or a rounded square around a key.
+        const float corner = keyboard ? radius * 0.3f : radius;
+        const float qx = std::fabs(x) - radius + corner, qy = std::fabs(y) - radius + corner;
+        const float outside = std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - corner;
         float turn = std::atan2(x, -y) / 6.2831853f;  // 0 at the top, clockwise
         if (turn < 0) turn += 1;
         const float filled = progress >= 1 ? 1 : progress <= 0 ? 0 : edge((progress - turn) * 6.2831853f * dist);
-        return static_cast<int>(std::lround(edge(half - std::fabs(dist - radius)) * (0.25f + 0.75f * filled) * 16));
+        return static_cast<int>(std::lround(edge(half - std::fabs(outside)) * (0.25f + 0.75f * filled) * 16));
     });
-    DrawTextImage(letter, cx - letter.w / 2, cy - letter.h / 2, sw, sh);
+    const ScaledIcon& icon = keyboard ? key : pad;
+    if (icon.size) DrawIcon(icon, cx - icon.size / 2, cy - icon.size / 2, sw, sh);
+    else DrawTextImage(letter, cx - letter.w / 2, cy - letter.h / 2, sw, sh);
     DrawTextImage(label, left + height + gap, cy - label.h / 2, sw, sh);
 }
 
@@ -373,13 +482,15 @@ static void DrawPrompt(float progress) {
 static void ShowPrompt(float progress) {
     static uint64_t drawnAt;
     static float drawn;
+    static bool drawnKeyboard;
     if (!g_drawQueue || g_drawQueue->ready.begin != g_drawQueue->ready.end) return;  // last one not on screen yet
     const uint64_t now = GetTickCount64();
     // RedHook repeats the last drawing for 30 frames, so an unchanged prompt needs little redrawing.
-    if (g_promptShown && drawn == progress && now - drawnAt < 60) return;
-    DrawPrompt(progress);
+    const bool keyboard = UsingKeyboard();
+    if (g_promptShown && drawn == progress && drawnKeyboard == keyboard && now - drawnAt < 60) return;
+    DrawPrompt(progress, keyboard);
     HandOver();
-    drawnAt = GetTickCount64(), drawn = progress;
+    drawnAt = GetTickCount64(), drawn = progress, drawnKeyboard = keyboard;
     g_promptShown = true;
 }
 // Called from our script, so not while paused. Something invisible replaces the repeated prompt.
@@ -516,6 +627,26 @@ static bool Resolve() {
         }
     if (!g_getText) LOG(Log_Warning, "Text lookup not found. The prompt will be in English.");
 
+    // File access. One loader reads a "preload" list with open and close, another "fonttex" files with read.
+    // lea rdx, "preload" / lea r8, "fonttex"
+    uint8_t *preload = FindBytes(rdata, "\0preload", 9), *fonttex = FindBytes(rdata, "\0fonttex", 9);
+    for (Range r = text; uint8_t* p = preload ? FindBytes(r, "\x48\x8D\x15", 3) : nullptr; r.begin = p + 1)
+        if (p + 0x81 < text.end && Rel(p + 3) == preload + 1 && p[-0x51] == 0xE8 && !memcmp(p + 0x79, "\x48\x8B\xCB\xE8", 4)) {
+            g_open = reinterpret_cast<OpenFn>(Rel(p - 0x50));
+            g_close = reinterpret_cast<CloseFn>(Rel(p + 0x7D));
+            break;
+        }
+    for (Range r = text; uint8_t* p = fonttex ? FindBytes(r, "\x4C\x8D\x05", 3) : nullptr; r.begin = p + 1)
+        if (p + 0x65 < text.end && Rel(p + 3) == fonttex + 1 && !memcmp(p + 0x5D, "\x48\x8B\xCF\xE8", 4)) {
+            g_read = reinterpret_cast<ReadFn>(Rel(p + 0x61));
+            break;
+        }
+    if (!g_read || !g_close) {
+        g_open = nullptr;
+        LOG(Log_Warning, "File access not found. The prompt will show a plain A.");
+    }
+    g_usingKeyboard = reinterpret_cast<HandlerFn>(FindHandler(text, 0xFB46B5D6));
+
     if (!HookHandler(down, HookDown, &g_down) ||
         !HookHandler(FindHandler(text, 0xDA674AE0), HookPressed, &g_pressed)) {
         Unhook();
@@ -587,6 +718,7 @@ static void ScriptMain() {
     }
     while (!HookPauseScreen()) ScriptWait(250);
     FindDrawQueue();
+    LoadIcons();
     g_enabled = true;  // only take the button away once the replacement works
     LOG(Log_Info, "Ready. Pause a cutscene and hold accept to skip it.");
     while (true) {

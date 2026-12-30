@@ -10,7 +10,7 @@ During a cutscene:
 2. **Pause still pauses**, as in the stock game.
 3. **Holding A for 1 second on the pause screen skips the cutscene.**
 4. **No minimum wait.** The stock game refuses to skip in a cutscene's first 1.5 seconds. Remove that; the hold is the safeguard.
-5. Bonus: a small circle fills up during the hold.
+5. Bonus: a small circle fills up during the hold, around the game's own A or Enter icon, whichever device is in use.
 6. The prompt is translated into every language the base game supports.
 
 ## Constraints
@@ -39,3 +39,5 @@ During a cutscene:
 - The game still presents frames while paused. The picture looks frozen because the scene is.
 - Buttons added to the game's own `Cutscene_PausedPrompt` never show up. The prompt is drawn through RedHook.
 - Scripts can ignore or miss a single "pressed" answer, so the skip is offered until it takes.
+- Button icons are read at run time from the game's own `$/fonts/packed` sheets. Never commit game art.
+- `IS_USING_KEYBOARD_AND_MOUSE` says which icon to show. It is checked every update, so the prompt switches live.
