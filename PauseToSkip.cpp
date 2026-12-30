@@ -1,8 +1,8 @@
 // PauseToSkip: a RedHook plugin for Red Dead Redemption (PC). Goals are in AGENTS.md.
 //
 // Scripts skip cutscenes by polling the "@UI.ACCEPT" action. While a cutscene is up we answer "not
-// pressed" to every such poll, and answer "pressed" once after accept was held on the pause screen.
-// The game's own skip code then does the fade, cleanup and mission state.
+// pressed" to every such poll. After accept was held on the pause screen we answer "pressed" to the
+// skip code until the skip takes. The game's own skip code then does the fade, cleanup and mission state.
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
@@ -41,7 +41,7 @@ static bool ImportRedHook() {
 #define LOG(type, fmt, ...) Print(type, "[PauseToSkip] " fmt, ##__VA_ARGS__)
 
 static constexpr uint64_t kHoldMs = 1000;
-static constexpr uint64_t kPendingMs = 5000;  // a script may be mid-fade and not polling right away
+static constexpr uint64_t kPendingMs = 10000;  // a script may be mid-fade or still setting up
 static constexpr const char* kAccept = "@UI.ACCEPT";
 static constexpr const char* kTextKey = "GENERIC_DBUFFER128_0";  // one of the game's writable strings
 
@@ -145,8 +145,8 @@ static uint8_t* FindHandler(Range text, uint32_t hash) {
 }
 
 // ---- state (all touched on the game's main thread only) --------------------------------------
-static uint64_t g_pendingUntil;   // non-zero: report one accept press to the skip code before this time
-static uint64_t g_consumedAt;     // other scripts polling in the same frame see the same press
+static uint64_t g_pendingUntil;   // non-zero: tell the skip code accept is pressed, until this time
+static uint32_t g_answers;        // times we did so for the current skip
 static uint64_t g_holdStart;
 static uint64_t g_lastPausedTick;
 static bool g_released;           // accept was seen up since the pause screen opened
@@ -167,36 +167,52 @@ static bool AcceptDown() {
     return result != 0;
 }
 
-// The standard skip code, which can run just before the cutscene screen is up. The name argument
-// points into script bytecode, so the code after it identifies the call. It is the same in all 165
-// copies: push 1, push 0, call native, branch, push "Cutscenes_Paused".
-static bool IsSkipSite(const char* name) {
-    auto* c = reinterpret_cast<const uint8_t*>(name) + strlen(kAccept) + 1;
+// The name argument points into script bytecode, so the code after it identifies the call.
+template <size_t N> static bool Matches(const uint8_t* code, const int (&pattern)[N]) {
+    for (size_t i = 0; i < N; i++)
+        if (pattern[i] >= 0 && code[i] != pattern[i]) return false;
+    return true;
+}
+// The standard skip code. It is the same in all 165 copies, and can run just before the cutscene
+// screen is up: push 1, push 0, call native, branch, push "Cutscenes_Paused".
+static bool IsStandardSkip(const uint8_t* code) {
     static constexpr int kCode[] = {0x8c, 0x8b, 0x2c, -1, -1, 0x63, -1, -1, 0x6f, 0x11};
-    for (int b : kCode) {
-        if (b >= 0 && *c != b) return false;
-        c++;
-    }
-    return !strcmp(reinterpret_cast<const char*>(c), "Cutscenes_Paused");
+    return Matches(code, kCode) && !strcmp(reinterpret_cast<const char*>(code) + 10, "Cutscenes_Paused");
+}
+// Scenes with their own skip code. Other scripts poll accept during cutscenes too (player.wsc always
+// runs), and must not be told it is pressed.
+static bool IsSpecialSkip(const uint8_t* code) {
+    static constexpr int kCodes[][16] = {
+        {0x8c, 0x8b, 0x2c, -1, -1, 0x63, 0x00, 0x17, 0x25, 0x6a, 0x4e, 0x09, 0x09, 0x25, 0x6a, 0x4e},  // marshal02
+        {0x8c, 0x8b, 0x2c, -1, -1, 0x63, 0x00, 0x19, 0x8c, 0x4e, 0x07, 0x04, 0x2c, -1, -1, 0x06},      // ranch04
+        {0x8c, 0x8b, 0x2c, -1, -1, 0x63, 0x00, 0x04, 0x8c, 0x4e, 0x07, 0x04, 0x4c, 0x06, 0x05, 0x52},  // ranch04
+        {0x8c, 0x8b, 0x2c, -1, -1, 0x63, 0x00, 0x09, 0x94, 0x94, 0x94, 0x95, 0x95, 0x8c, 0x52, 0xdf},  // native03
+        {0x8c, 0x8b, 0x2c, -1, -1, 0x63, 0x00, 0x1b, 0x2c, -1, -1, 0x2c, -1, -1, 0x94, 0x94},          // gun03
+        {0x8c, 0x8b, 0x2c, -1, -1, 0x63, 0x00, 0x03, 0x8f, 0x3c, 0x0e, 0x3b, 0x0e, 0x6e, 0x05, 0x00},  // first bounty pay
+        {0x8c, 0x8b, 0x2c, -1, -1, 0x63, 0x00, 0x47, 0x38, 0x4a, 0x25, 0x0e, 0x65, 0x00, 0x40, 0x8c},  // reporting a crime
+        {0x8c, 0x8b, 0x2c, -1, -1, 0x3a, 0x6b, 0x96, 0x52, 0x74, 0xfd, 0x1f, 0x37, 0x00, 0xaf, 0x2f},  // leaving jail
+        {0x8c, 0x8b, 0x2c, -1, -1, 0x20, 0x1f, 0x63, 0x00, 0x1f, 0x2c, -1, -1, 0x41, 0x03, 0xe8},      // rcm_return2
+    };
+    for (auto& code16 : kCodes)
+        if (Matches(code, code16)) return true;
+    return false;
 }
 
 static void FilterAccept(NativeContext* ctx, HandlerFn original) {
     const char* name = reinterpret_cast<const char*>(ctx->args[0]);
-    if (!g_enabled || !name || _stricmp(name, kAccept) || !(CutsceneActive() || IsSkipSite(name)))
-        return original(ctx);
-    const uint64_t now = GetTickCount64();
+    if (!g_enabled || !name || _stricmp(name, kAccept)) return original(ctx);
+    const uint8_t* code = reinterpret_cast<const uint8_t*>(name) + strlen(kAccept) + 1;
+    const bool standard = IsStandardSkip(code);
+    if (!standard && !CutsceneActive()) return original(ctx);
     if (!g_loggedBlock) {
         g_loggedBlock = true;
         LOG(Log_Info, "Accept is now ignored during cutscenes.");
     }
-    bool skip = now - g_consumedAt < 5;
-    if (g_pendingUntil && !UiActive("Cutscenes_Paused")) {
-        skip = now < g_pendingUntil;
-        LOG(skip ? Log_Info : Log_Warning, "%s", skip ? "Skipping cutscene." : "Skip request expired.");
-        g_pendingUntil = 0;
-        if (skip) g_consumedAt = now;
-    }
-    *ctx->result = skip;
+    *ctx->result = 0;
+    if (!g_pendingUntil || GetTickCount64() >= g_pendingUntil || UiActive("Cutscenes_Paused")) return;
+    if (!standard && !IsSpecialSkip(code)) return;
+    if (!g_answers++) LOG(Log_Info, "Told the %s skip code that accept is pressed.", standard ? "standard" : "special");
+    *ctx->result = 1;
 }
 static void HookPressed(NativeContext* ctx) { FilterAccept(ctx, g_pressed); }
 static void HookDown(NativeContext* ctx) { FilterAccept(ctx, g_down); }
@@ -214,6 +230,28 @@ static void HookTime(NativeContext* ctx) {
 // ---- hold ring -------------------------------------------------------------------------------
 // Drawn as anti-aliased pixel runs, so the mod needs no image files. RedHook takes rects by centre,
 // in 0..1 screen coordinates.
+//
+// RedHook queues draws until the next presented frame. The paused game can update more often than it
+// presents, and a ring is ~800 draws, so only queue one once the last was picked up.
+struct DrawQueue { char *begin, *end; };
+static DrawQueue* g_drawQueue;  // null: RedHook changed, fall back to limiting by time
+static uint32_t g_updates, g_ringsDrawn;
+
+static void FindDrawQueue() {
+    auto* code = reinterpret_cast<uint8_t*>(DrawRect);  // ... lea rcx, [rax-58h] / call getter / nop / mov rsi, [rax]
+    if (memcmp(code + 0x33, "\x48\x8D\x48\xA8\xE8", 5) || memcmp(code + 0x3C, "\x90\x48\x8B\x30", 4)) return;
+    static void* owner[2];  // a shared_ptr, kept for the life of the process
+    reinterpret_cast<void* (*)(void*)>(Rel(code + 0x38))(owner);
+    g_drawQueue = static_cast<DrawQueue*>(owner[0]);
+}
+static bool ReadyToDraw() {
+    static uint64_t last;
+    const uint64_t now = GetTickCount64();
+    if (g_drawQueue ? g_drawQueue->begin != g_drawQueue->end : now - last < 16) return false;
+    last = now;
+    return true;
+}
+
 static bool ScreenSize(int& w, int& h) {
     static HWND window;
     DWORD pid = 0;
@@ -271,6 +309,8 @@ static void HookPausedUpdate(Node* node, float dt) {
     if (now - g_lastPausedTick > 250) {  // not updated recently: the screen was just opened
         g_released = g_popped = false;
         g_holdStart = 0;
+        // Paused again before an earlier skip took: drop it. A recent one is just a slow frame.
+        if (g_pendingUntil && now + kPendingMs > g_pendingUntil + 1000) g_pendingUntil = 0;
         LOG(Log_Info, "Cutscene paused.");
     }
     g_lastPausedTick = now;
@@ -280,12 +320,21 @@ static void HookPausedUpdate(Node* node, float dt) {
         if (g_holdStart) ClearRing();
         g_holdStart = 0;
     } else if (g_released) {
-        if (!g_holdStart) g_holdStart = now;
-        DrawRing(std::min(1.0f, float(now - g_holdStart) / kHoldMs));
+        if (!g_holdStart) {
+            g_holdStart = now;
+            g_updates = g_ringsDrawn = 0;
+        }
+        g_updates++;
+        if (ReadyToDraw()) {
+            g_ringsDrawn++;
+            DrawRing(std::min(1.0f, float(now - g_holdStart) / kHoldMs));
+        }
         if (now - g_holdStart >= kHoldMs) {
             g_popped = true;
             g_pendingUntil = now + kPendingMs;
-            LOG(Log_Info, "Hold complete, resuming to skip.");
+            g_answers = 0;
+            LOG(Log_Info, "Hold complete, resuming to skip. (%u updates, %u circles drawn, queue %s)", g_updates,
+                g_ringsDrawn, g_drawQueue ? "tracked" : "not tracked");
             UiPop("Cutscenes_Paused");
         }
     }
@@ -452,18 +501,44 @@ static void EnsureButton() {
     LOG(Log_Info, "Added the skip prompt to the cutscene pause screen.");
 }
 
+// Ends a skip request once the skip took: the scene fades out or its screen goes away.
+static void WatchSkip() {
+    static bool fading;
+    static uint64_t lastActive, lastRun;
+    const uint64_t now = GetTickCount64();
+    if (!g_pendingUntil) fading = false;
+    // Scripts, and so this check, don't run while paused. Start counting afresh after a gap.
+    if (now - lastRun > 250 || CutsceneActive() || UiActive("Cutscenes_Paused")) lastActive = now;
+    lastRun = now;
+    if (!g_pendingUntil || UiActive("Cutscenes_Paused")) return;
+    if (now >= g_pendingUntil) {
+        LOG(fading ? Log_Info : Log_Warning, "%s (answered %u times)", fading ? "Skipped." : "Skip did not take.", g_answers);
+    } else if (now - lastActive > 500) {
+        LOG(Log_Info, "Cutscene ended. (answered %u times)", g_answers);
+    } else {
+        if (!fading && g_answers && (Native(0xE5CC6F08, 0, 0) & 0xff)) {  // HUD_IS_FADING
+            fading = true;
+            g_pendingUntil = std::min(g_pendingUntil, now + 500);
+        }
+        return;
+    }
+    g_pendingUntil = 0;
+}
+
 static void ScriptMain() {
     if (!Resolve()) {
         LOG(Log_Error, "Unsupported game version. The mod is off and cutscenes behave as normal.");
         while (true) ScriptWait(60000);
     }
     while (!HookPauseScreen()) ScriptWait(250);
+    FindDrawQueue();
     g_enabled = true;  // only take the button away once the replacement works
     LOG(Log_Info, "Ready. Pause a cutscene and hold accept to skip it.");
     while (true) {
         EnsureButton();
         if (CutsceneActive()) UiSetString(kTextKey, PromptText());
-        ScriptWait(100);
+        WatchSkip();
+        ScriptWait(g_pendingUntil ? 0 : 100);
     }
 }
 
