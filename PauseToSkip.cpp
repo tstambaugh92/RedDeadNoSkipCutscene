@@ -4,6 +4,7 @@
 // pressed" to every such poll. After accept was held on the pause screen we answer "pressed" to the
 // skip code until the skip takes. The game's own skip code then does the fade, cleanup and mission state.
 #include <windows.h>         // Windows API: memory patching, DLL lookup, window size, and drawing text with system fonts
+#include <bcrypt.h>          // AES decryption, for the index of the game archive with the font
 #include <algorithm>         // std::min, max and clamp, plus all_of-style checks on glyphs
 #include <atomic>            // the on/off flag for the hooks
 #include <cmath>             // square roots and angles for the ring, rounding for image scaling
@@ -330,23 +331,114 @@ static bool UsingKeyboard() {
 }
 
 // ---- the game's prompt font --------------------------------------------------------------------
-// "RDR2 Narrow", read from the game's files at run time. The letter shapes are a distance field on a
-// 1024x1024 sheet in a texture dictionary, and their positions are in the popup menu's file. Both are
-// resources: a 12-byte header, then zstd data. Pointers in them are 0x5xxxxxxx for the first part and
-// 0x6xxxxxxx for the second.
+// "RDR2 Narrow", read from the player's copy of the game at run time. The letter shapes are a distance field on
+// a 1024x1024 sheet in a texture dictionary, and their positions are in the popup menu's file.
+//
+// Both are in game\flash.rpf, which we open ourselves. The game's file functions must not be used for them: they
+// assume an older compression, and deliberately crash the game when they meet these files.
+
+// Hashes a name the way the game's archives do (Jenkins one-at-a-time, lower case), to find a file in the index.
+static uint32_t HashName(const char* name, size_t length) {
+    uint32_t hash = 0;
+    for (size_t i = 0; i < length; i++) {
+        const char c = name[i];
+        hash += static_cast<uint8_t>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        hash += hash << 10;
+        hash ^= hash >> 6;
+    }
+    hash += hash << 3;
+    hash ^= hash >> 11;
+    return hash + (hash << 15);
+}
+
+// A game archive on disk (RPF version 6). It is a list of folders and files, encrypted, and then the files.
+class Archive {
+public:
+    // Opens an archive in the "game" folder next to RDR.exe and decrypts its index. `key` is the game's own key.
+    Archive(const wchar_t* name, const uint8_t* key) {
+        wchar_t path[1024];
+        const DWORD length = GetModuleFileNameW(nullptr, path, 1024);
+        wchar_t* slash = length && length < 1024 ? wcsrchr(path, L'\\') : nullptr;
+        if (!slash || slash - path + wcslen(name) + 8 > 1024) return;
+        wcscpy(slash + 1, L"game\\");
+        wcscat(slash, name);
+        m_file = _wfopen(path, L"rb");
+        uint32_t header[4];  // "RPF6", number of entries, (unused here), whether the index is encrypted
+        if (!m_file || fread(header, 1, sizeof header, m_file) != sizeof header || header[0] != 0x36465052) return;
+        const uint32_t count = Swap(header[1]);
+        if (!count || count > 100000) return;  // the real archives have at most a few thousand
+        std::vector<uint8_t> index((count * sizeof(Entry) + 15) & ~size_t(15));  // AES works on 16-byte blocks
+        if (fread(index.data(), 1, index.size(), m_file) != index.size()) return;
+        if (header[3] && !Decrypt(index, key)) return;
+        m_entries.resize(count);
+        memcpy(m_entries.data(), index.data(), count * sizeof(Entry));
+        for (Entry& e : m_entries)
+            for (uint32_t& field : e.fields) field = Swap(field);
+    }
+    ~Archive() {
+        if (m_file) fclose(m_file);
+    }
+    Archive(const Archive&) = delete;
+    // Finds a file by its path and moves to its start, ready to read. False if it isn't there, which is also what
+    // happens if the key was wrong.
+    FILE* Find(const char* path) {
+        if (m_entries.empty()) return nullptr;
+        const Entry* at = &m_entries[0];  // the root folder
+        while (*path) {
+            const char* end = strchr(path, '/');
+            const size_t length = end ? end - path : strlen(path);
+            const uint32_t hash = HashName(path, length);
+            // Folder: [2] first child, with 80h in the top byte, [3] number of children.
+            const size_t first = at->fields[2] & 0x7fffffff, children = at->fields[3] & 0xfffffff;
+            if (at->fields[2] >> 24 != 0x80 || first > m_entries.size() || children > m_entries.size() - first) return nullptr;
+            const Entry* found = nullptr;
+            for (size_t i = first; i < first + children && !found; i++)
+                if (m_entries[i].fields[0] == hash) found = &m_entries[i];
+            if (!found) return nullptr;
+            at = found;
+            path += length + (end != nullptr);
+        }
+        if (at->fields[2] >> 24 == 0x80) return nullptr;  // a folder
+        // File: [2] position in units of 8 bytes. The lowest byte is not part of it.
+        return _fseeki64(m_file, int64_t(at->fields[2] & 0x7fffff00) * 8, SEEK_SET) ? nullptr : m_file;
+    }
+
+private:
+    struct Entry { uint32_t fields[5]; };  // [0] hash of the name, the others as described in Find
+    // Reverses the bytes of a number, because archives store them the other way round.
+    static uint32_t Swap(uint32_t v) { return v >> 24 | (v >> 8 & 0xff00) | (v << 8 & 0xff0000) | v << 24; }
+    // Decrypts the index: AES-256, which the game applies 16 times over.
+    static bool Decrypt(std::vector<uint8_t>& data, const uint8_t* key) {
+        BCRYPT_ALG_HANDLE aes = nullptr;
+        BCRYPT_KEY_HANDLE handle = nullptr;
+        bool ok = key && BCryptOpenAlgorithmProvider(&aes, BCRYPT_AES_ALGORITHM, nullptr, 0) >= 0 &&
+                  BCryptSetProperty(aes, BCRYPT_CHAINING_MODE, reinterpret_cast<uint8_t*>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_ECB)),
+                                    sizeof BCRYPT_CHAIN_MODE_ECB, 0) >= 0 &&
+                  BCryptGenerateSymmetricKey(aes, &handle, nullptr, 0, const_cast<uint8_t*>(key), 32, 0) >= 0;
+        for (int round = 0; ok && round < 16; round++) {
+            ULONG done = 0;
+            ok = BCryptDecrypt(handle, data.data(), data.size(), nullptr, nullptr, 0, data.data(), data.size(), &done, 0) >= 0 &&
+                 done == data.size();
+        }
+        if (handle) BCryptDestroyKey(handle);
+        if (aes) BCryptCloseAlgorithmProvider(aes, 0);
+        return ok;
+    }
+    FILE* m_file = nullptr;
+    std::vector<Entry> m_entries;
+};
+
+// The font's files are "resources": a 12-byte header, then zstd data. Pointers in them are 0x5xxxxxxx for the first
+// part and 0x6xxxxxxx for the second.
+//
 // Reads one such file. It unpacks only as far as asked, as the font file is 44 MB and we need a quarter of it.
 class Resource {
 public:
-    // Opens a file and works out the sizes of its two parts. On failure Unpack returns false.
-    explicit Resource(const char* path, const char* extension) {
-        m_stream = g_open ? g_open(nullptr, path, extension, false, true) : nullptr;
-        if (!m_stream) {
-            LOG(Log_Warning, "%s.%s not found.", path, extension);
-            return;
-        }
+    // Opens a file in the archive and works out the sizes of its two parts. On failure Unpack returns false.
+    Resource(Archive& archive, const char* path) : m_file(archive.Find(path)) {
         uint32_t header[3] = {};
-        if (!ReadAll(m_stream, header, sizeof header) || header[0] != 0x05435352) {  // "RSC", 5
-            LOG(Log_Warning, "%s.%s has an unknown format (%08x %08x %08x).", path, extension, header[0], header[1], header[2]);
+        if (!m_file || fread(header, 1, sizeof header, m_file) != sizeof header || header[0] != 0x05435352) {  // "RSC", 5
+            LOG(Log_Warning, "%s %s.", path, m_file ? "has an unknown format" : "not found");
             return;
         }
         // Each part's size is packed as an 11-bit number and a 4-bit shift.
@@ -355,11 +447,9 @@ public:
         m_size = m_firstPart + (size_t(flags >> 15 & 0x7ff) << ((flags >> 26 & 0xf) + 8));
         m_zstd = ZSTD_createDStream();
     }
-    // Closes the file and frees the unpacker.
-    ~Resource() {
-        if (m_stream) g_close(m_stream);
-        ZSTD_freeDStream(m_zstd);
-    }
+    // Frees the unpacker. The file belongs to the archive.
+    ~Resource() { ZSTD_freeDStream(m_zstd); }
+    Resource(const Resource&) = delete;
     // Size of the first part, which holds everything except the pictures.
     size_t FirstPart() const { return m_firstPart; }
     // Unpacks the file up to the given offset, so the data there can be read. False if the file is damaged.
@@ -367,9 +457,9 @@ public:
         if (!m_zstd || end > m_size) return false;
         while (data.size() < end) {
             if (m_input.pos == m_input.size) {
-                const int got = g_read(m_stream, m_buffer.data(), int(m_buffer.size()));
-                if (got <= 0) return false;
-                m_input = {m_buffer.data(), size_t(got), 0};
+                const size_t got = fread(m_buffer.data(), 1, m_buffer.size(), m_file);
+                if (!got) return false;
+                m_input = {m_buffer.data(), got, 0};
             }
             const size_t old = data.size();
             data.resize(std::min(m_size, old + 0x40000));  // unpack 256 KB at a time
@@ -398,7 +488,7 @@ public:
     std::vector<uint8_t> data;  // what has been unpacked so far
 
 private:
-    void* m_stream = nullptr;               // the open game file
+    FILE* m_file;                        // the archive, at the next packed byte
     ZSTD_DStream* m_zstd = nullptr;         // the unpacker
     size_t m_firstPart = 0, m_size = 0;     // unpacked sizes: first part, whole file
     std::vector<uint8_t> m_buffer = std::vector<uint8_t>(0x10000);  // 64 KB of packed data at a time
@@ -415,12 +505,13 @@ struct GameFont {
     std::unordered_map<uint16_t, Glyph> glyphs;
 };
 static GameFont g_font;
+static const uint8_t* g_archiveKey;  // the key to the archives, inside the running game
 
 // Reads the size and position of every letter, which we need to lay out text in the game's font.
-static bool LoadGlyphs(const char* folder) {
+static bool LoadGlyphs(Archive& archive, const char* folder) {
     char path[64];
-    snprintf(path, sizeof path, "$/flash/%s/popup", folder);
-    Resource file(path, "wsf");
+    snprintf(path, sizeof path, "flash/%s/popup.wsf", folder);
+    Resource file(archive, path);
     if (!file.Unpack(file.FirstPart())) return false;
     static constexpr char kName[] = "RDR2 Narrow";
     for (Range r = {file.data.data(), file.data.data() + file.data.size()};
@@ -448,10 +539,10 @@ static bool LoadGlyphs(const char* folder) {
     return false;
 }
 // Reads the picture that holds the letter shapes of the game's prompt font.
-static bool LoadSheet(const char* folder) {
+static bool LoadSheet(Archive& archive, const char* folder) {
     char path[64];
-    snprintf(path, sizeof path, "$/flash/sdf/%s/fontTexDict", folder);
-    Resource file(path, "wtd");
+    snprintf(path, sizeof path, "flash/sdf/%s/fonttexdict.wtd", folder);
+    Resource file(archive, path);
     uint32_t list;
     uint16_t count;
     // Dictionary: +18h list of pictures, +1Ch how many.
@@ -478,7 +569,8 @@ static bool LoadSheet(const char* folder) {
 // Loads the game's prompt font for a language, so our text matches the rest of the game.
 static void LoadGameFont(const Language& language) {
     if (!language.files) return;
-    const bool ok = LoadGlyphs(language.files) && LoadSheet(language.files);
+    Archive archive(L"flash.rpf", g_archiveKey);
+    const bool ok = LoadGlyphs(archive, language.files) && LoadSheet(archive, language.files);
     if (!ok) g_font = {};
     LOG(ok ? Log_Info : Log_Warning, "Game font (%s) %s.", language.files, ok ? "loaded" : "could not be read, using a system font");
 }
@@ -946,6 +1038,14 @@ static bool Resolve() {
         LOG(Log_Warning, "File access not found. The prompt will show a plain A.");
     }
     g_usingKeyboard = reinterpret_cast<HandlerFn>(FindHandler(text, 0xFB46B5D6));  // IS_USING_KEYBOARD_AND_MOUSE
+
+    // The key to the game's archives, to read the font. It is passed on with its size, 32 bytes:
+    // lea rcx, key / lea edx, [r8+20h] / call
+    for (Range r = text; uint8_t* p = FindBytes(r, "\x41\x8D\x50\x20\xE8", 5); r.begin = p + 1)
+        if (p - 7 >= text.begin && !memcmp(p - 7, "\x48\x8D\x0D", 3) && In(Section(".data"), Rel(p - 4))) {
+            g_archiveKey = Rel(p - 4);
+            break;
+        }
 
     // The two button checks. Without both, A could still skip, so give up.
     if (!HookHandler(down, HookDown, &g_down) ||

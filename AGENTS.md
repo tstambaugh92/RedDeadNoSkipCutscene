@@ -40,7 +40,11 @@ During a cutscene:
 - Buttons added to the game's own `Cutscene_PausedPrompt` never show up. The prompt is drawn through RedHook.
 - Scripts can ignore or miss a single "pressed" answer, so the skip is offered until it takes.
 - Button icons are read at run time from the game's own `$/fonts/packed` sheets. Never commit game art.
-- The prompt font is the game's "RDR2 Narrow", also read at run time: letter shapes from `$/flash/sdf/<lang>/fontTexDict.wtd`,
-  positions from `$/flash/<lang>/popup.wsf`. Both are zstd-compressed, hence `third_party/zstd` (v1.5.7, decoder only).
-  Japanese, Korean and Chinese use system fonts.
+- The prompt font is the game's "RDR2 Narrow", also read at run time from `game/flash.rpf`: letter shapes from
+  `flash/sdf/<lang>/fonttexdict.wtd`, positions from `flash/<lang>/popup.wsf`. Both are zstd-compressed, hence
+  `third_party/zstd` (v1.5.7, decoder only). Japanese, Korean and Chinese use system fonts.
+- **Never read `.wsf`, `.wtd` or other "RSC" resources with the game's own file functions.** They assume zlib, and the game
+  deliberately crashes (int3 on its file thread) when it meets zstd. This crashed every save load once. The mod opens the
+  archive itself. The `.dds` icon sheets are fine.
+- A build is only "tested" if the game was started after it was installed. Check the time of `RedHook.Log`.
 - `IS_USING_KEYBOARD_AND_MOUSE` says which icon to show. It is checked every update, so the prompt switches live.
