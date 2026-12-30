@@ -1,3 +1,6 @@
+![Hold to Skip prompt with the Xbox A button](screens/Xbox_A.png)
+![Hold to Skip prompt with the Enter key](screens/PC_Enter.png)
+
 I fidget my controller during cutscenes. Red Dead skips cutscenes if you hit A. That sucks.
 
 This mod just moves that functionality to the pause screen. Instead of A, now hit Start to Pause, and hold A for 1 second.
