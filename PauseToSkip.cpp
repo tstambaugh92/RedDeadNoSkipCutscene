@@ -8,10 +8,14 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <utility>
+#include <unordered_map>
 #include <vector>
+
+#include "third_party/zstd/zstd.h"
 
 // RedHook exports MSVC-mangled names, which MinGW can't link against, so look them up at load time.
 enum LogType { Log_Info = 1, Log_Warning, Log_Error };
@@ -49,7 +53,8 @@ static constexpr const char* kAccept = "@UI.ACCEPT";
 // The prompt in every language the game ships, in the wording of its own "Hold to..." and "Skip..."
 // strings. The language is recognised by how the game's "Hold to follow rider" line starts.
 static constexpr uint32_t kProbeHash = 0x31d5df80;
-struct Language { const char *probe, *text; const wchar_t* font = L"Georgia"; };
+// `files` is the folder with the game's font for it. The others use a system font.
+struct Language { const char *probe, *text; const wchar_t* font = L"Georgia"; const char* files = "efigs"; };
 static constexpr Language kLanguages[] = {
     {"Hold to", "Hold to Skip"},                                   // English
     {"Maintenez", "Maintenir pour passer"},                        // French
@@ -57,13 +62,13 @@ static constexpr Language kLanguages[] = {
     {"Segui il", "Salta (tieni premuto)"},                         // Italian
     {"Mantén pulsado", "Mantener pulsado para omitir"},            // Spanish (Spain)
     {"Mantén presionado", "Mantener presionado para omitir"},      // Spanish (Latin America)
-    {"Segurar", "Segurar para pular"},                             // Portuguese (Brazil)
-    {"Przytrzymaj", "Przytrzymaj, by pominąć"},                    // Polish
-    {"Следовать", "Пропустить (удерживать)"},                      // Russian
-    {"押したまま", "長押しでスキップ", L"Yu Gothic UI"},  // Japanese
-    {"기수", "건너뛰기(누르고 있기)", L"Malgun Gothic"},  // Korean
-    {"按住跟隨", "按住跳過", L"Microsoft JhengHei"},  // Chinese (Traditional)
-    {"按住以跟随", "按住跳过", L"Microsoft YaHei"},  // Chinese (Simplified)
+    {"Segurar", "Segurar para pular", L"Georgia", "brplru"},                             // Portuguese (Brazil)
+    {"Przytrzymaj", "Przytrzymaj, by pominąć", L"Georgia", "brplru"},                    // Polish
+    {"Следовать", "Пропустить (удерживать)", L"Georgia", "brplru"},                      // Russian
+    {"押したまま", "長押しでスキップ", L"Yu Gothic UI", nullptr},  // Japanese
+    {"기수", "건너뛰기(누르고 있기)", L"Malgun Gothic", nullptr},  // Korean
+    {"按住跟隨", "按住跳過", L"Microsoft JhengHei", nullptr},  // Chinese (Traditional)
+    {"按住以跟随", "按住跳过", L"Microsoft YaHei", nullptr},  // Chinese (Simplified)
 };
 
 // ---- natives ---------------------------------------------------------------------------------
@@ -277,6 +282,141 @@ static bool UsingKeyboard() {
     return result != 0;
 }
 
+// ---- the game's prompt font --------------------------------------------------------------------
+// "RDR2 Narrow", read from the game's files at run time. The letter shapes are a distance field on a
+// 1024x1024 sheet in a texture dictionary, and their positions are in the popup menu's file. Both are
+// resources: a 12-byte header, then zstd data. Pointers in them are 0x5xxxxxxx for the first part and
+// 0x6xxxxxxx for the second.
+class Resource {
+public:
+    explicit Resource(const char* path, const char* extension) {
+        m_stream = g_open ? g_open(nullptr, path, extension, false, true) : nullptr;
+        if (!m_stream) {
+            LOG(Log_Warning, "%s.%s not found.", path, extension);
+            return;
+        }
+        uint32_t header[3] = {};
+        if (!ReadAll(m_stream, header, sizeof header) || header[0] != 0x05435352) {
+            LOG(Log_Warning, "%s.%s has an unknown format (%08x %08x %08x).", path, extension, header[0], header[1], header[2]);
+            return;
+        }
+        const uint32_t flags = header[2];
+        m_firstPart = size_t(flags & 0x7ff) << ((flags >> 11 & 0xf) + 8);
+        m_size = m_firstPart + (size_t(flags >> 15 & 0x7ff) << ((flags >> 26 & 0xf) + 8));
+        m_zstd = ZSTD_createDStream();
+    }
+    ~Resource() {
+        if (m_stream) g_close(m_stream);
+        ZSTD_freeDStream(m_zstd);
+    }
+    size_t FirstPart() const { return m_firstPart; }
+    // Unpacks up to the given offset.
+    bool Unpack(size_t end) {
+        if (!m_zstd || end > m_size) return false;
+        while (data.size() < end) {
+            if (m_input.pos == m_input.size) {
+                const int got = g_read(m_stream, m_buffer.data(), int(m_buffer.size()));
+                if (got <= 0) return false;
+                m_input = {m_buffer.data(), size_t(got), 0};
+            }
+            const size_t old = data.size();
+            data.resize(std::min(m_size, old + 0x40000));
+            ZSTD_outBuffer output = {data.data() + old, data.size() - old, 0};
+            const size_t result = ZSTD_decompressStream(m_zstd, &output, &m_input);
+            data.resize(old + output.pos);
+            if (ZSTD_isError(result)) return false;
+        }
+        return true;
+    }
+    size_t Offset(uint32_t pointer) const {
+        return pointer >> 28 == 5 ? pointer & 0xfffffff : pointer >> 28 == 6 ? m_firstPart + (pointer & 0xfffffff) : SIZE_MAX;
+    }
+    template <class T> bool Get(size_t offset, T& value) const {
+        if (offset > data.size() || data.size() - offset < sizeof(T)) return false;
+        memcpy(&value, data.data() + offset, sizeof(T));
+        return true;
+    }
+    bool TextIs(size_t offset, const char* text) const {
+        const size_t size = strlen(text) + 1;
+        return offset <= data.size() && data.size() - offset >= size && !memcmp(data.data() + offset, text, size);
+    }
+    std::vector<uint8_t> data;
+
+private:
+    void* m_stream = nullptr;
+    ZSTD_DStream* m_zstd = nullptr;
+    size_t m_firstPart = 0, m_size = 0;
+    std::vector<uint8_t> m_buffer = std::vector<uint8_t>(0x10000);
+    ZSTD_inBuffer m_input = {nullptr, 0, 0};
+};
+
+static constexpr int kSheet = 1024;
+struct Glyph { float advance, left, top, width, height, x0, y0, x1, y1; };  // sheet pixels, then 1/1024 em
+struct GameFont {
+    std::vector<uint8_t> sheet;
+    std::unordered_map<uint16_t, Glyph> glyphs;
+};
+static GameFont g_font;
+
+static bool LoadGlyphs(const char* folder) {
+    char path[64];
+    snprintf(path, sizeof path, "$/flash/%s/popup", folder);
+    Resource file(path, "wsf");
+    if (!file.Unpack(file.FirstPart())) return false;
+    static constexpr char kName[] = "RDR2 Narrow";
+    for (Range r = {file.data.data(), file.data.data() + file.data.size()};
+         uint8_t* name = FindBytes(r, kName, sizeof kName); r.begin = name + 1) {
+        const size_t at = name - file.data.data(), font = at - 0x104;  // the name follows the font's fields
+        uint32_t codes, advances, sheet, cells;
+        uint16_t sheets, count;
+        if (at < 0x104 || !file.Get(font + 0x10, codes) || !file.Get(font + 0x14, advances) || !file.Get(font + 0x98, sheets) ||
+            !file.Get(font + 0xA0, count) || !file.Get(font + 0xA4, sheet) || sheets != 1 || !count || count > 4096 ||
+            !file.Get(file.Offset(sheet) + 4, cells))
+            continue;
+        for (int i = 0; i < count; i++) {
+            uint16_t code;
+            Glyph g;
+            if (!file.Get(file.Offset(codes) + i * 2, code) || !file.Get(file.Offset(advances) + i * 4, g.advance) ||
+                !file.Get(file.Offset(cells) + i * 32, reinterpret_cast<float(&)[8]>(g.left)))
+                break;
+            g_font.glyphs[code] = g;
+        }
+        if (g_font.glyphs.size() == count) return true;
+        g_font.glyphs.clear();
+    }
+    return false;
+}
+static bool LoadSheet(const char* folder) {
+    char path[64];
+    snprintf(path, sizeof path, "$/flash/sdf/%s/fontTexDict", folder);
+    Resource file(path, "wtd");
+    uint32_t list;
+    uint16_t count;
+    if (!file.Unpack(file.FirstPart()) || !file.Get(0x18, list) || !file.Get(0x1C, count)) return false;
+    for (int i = 0; i < count; i++) {
+        uint32_t texture, name, format, pixels;
+        uint16_t width, height;
+        if (!file.Get(file.Offset(list) + i * 4, texture)) return false;
+        const size_t at = file.Offset(texture);
+        if (!file.Get(at + 0x18, name) || !file.TextIs(file.Offset(name), "rdr2narrow.charset_0.dds")) continue;
+        constexpr size_t kBytes = size_t(kSheet) * kSheet;
+        if (!file.Get(at + 0x20, width) || !file.Get(at + 0x22, height) || !file.Get(at + 0x24, format) ||
+            !file.Get(at + 0x4C, pixels) || width != kSheet || height != kSheet || format != 50)  // D3DFMT_L8
+            return false;
+        const size_t offset = file.Offset(pixels);
+        if (offset == SIZE_MAX || !file.Unpack(offset + kBytes)) return false;
+        g_font.sheet.assign(file.data.begin() + offset, file.data.begin() + offset + kBytes);
+        return true;
+    }
+    return false;
+}
+static void LoadGameFont(const Language& language) {
+    if (!language.files) return;
+    const bool ok = LoadGlyphs(language.files) && LoadSheet(language.files);
+    if (!ok) g_font = {};
+    LOG(ok ? Log_Info : Log_Warning, "Game font (%s) %s.", language.files, ok ? "loaded" : "could not be read, using a system font");
+}
+
 // An icon scaled to size*size. Colours are rounded a little so that equal pixels form longer runs.
 struct ScaledIcon { int size = 0; std::vector<uint32_t> pixels; };  // 0xAARRGGBB
 static ScaledIcon ScaleIcon(const Icon& icon, int size) {
@@ -415,6 +555,52 @@ static void DrawTextImage(const TextImage& t, int x, int y, int sw, int sh) {
     DrawRuns(x, y, t.w, t.h, sw, sh, 240, 230, 210, [&](int px, int py) { return t.pixels[size_t(py) * t.w + px]; });
 }
 
+// A line of text in the game's font. Empty if that isn't loaded or lacks a letter.
+static TextImage RasterGameText(const char* utf8, float em) {
+    TextImage image;
+    wchar_t text[128];
+    const int length = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, text, 128) - 1;
+    const float scale = em / 1024;
+    const int margin = static_cast<int>(em / 8) + 1;
+    float width = 0;
+    for (int i = 0; i < length; i++) {
+        const auto g = g_font.glyphs.find(text[i]);
+        if (g_font.sheet.empty() || g == g_font.glyphs.end()) return image;
+        width += g->second.advance * scale;
+    }
+    if (length <= 0) return image;
+    // Capitals are about 0.78em tall. Leave room for accents and descenders, with the capitals centred.
+    const int capitals = static_cast<int>(em * 0.78f), baseline = capitals + static_cast<int>(em * 0.3f);
+    image.w = static_cast<int>(width) + margin * 2, image.h = baseline * 2 - capitals;
+    image.pixels.resize(size_t(image.w) * image.h);
+    float pen = margin;
+    for (int i = 0; i < length; i++) {
+        const Glyph& g = g_font.glyphs[text[i]];
+        const float x0 = pen + g.x0 * scale, x1 = pen + g.x1 * scale, y0 = baseline + g.y0 * scale, y1 = baseline + g.y1 * scale;
+        pen += g.advance * scale;
+        if (x1 <= x0 || y1 <= y0) continue;
+        for (int y = std::max(0, int(y0)); y < std::min(image.h, int(y1) + 1); y++)
+            for (int x = std::max(0, int(x0)); x < std::min(image.w, int(x1) + 1); x++) {
+                int inside = 0;
+                for (int sample = 0; sample < 16; sample++) {
+                    const float u = (x + (sample % 4 + 0.5f) / 4 - x0) / (x1 - x0), v = (y + (sample / 4 + 0.5f) / 4 - y0) / (y1 - y0);
+                    if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+                    const float sx = g.left + u * g.width - 0.5f, sy = g.top + v * g.height - 0.5f;
+                    const int ix = static_cast<int>(std::floor(sx)), iy = static_cast<int>(std::floor(sy));
+                    float value = 0;
+                    for (int corner = 0; corner < 4; corner++)
+                        value += g_font.sheet[size_t(std::clamp(iy + (corner >> 1), 0, kSheet - 1)) * kSheet +
+                                              std::clamp(ix + (corner & 1), 0, kSheet - 1)] *
+                                 (corner & 1 ? sx - ix : 1 - (sx - ix)) * (corner >> 1 ? sy - iy : 1 - (sy - iy));
+                    inside += value >= 128;
+                }
+                uint8_t& pixel = image.pixels[size_t(y) * image.w + x];
+                pixel = std::max(pixel, static_cast<uint8_t>(inside));
+            }
+    }
+    return image;
+}
+
 static const Language& GameLanguage();
 
 static void DrawIcon(const ScaledIcon& icon, int x, int y, int sw, int sh) {
@@ -442,7 +628,8 @@ static void DrawPrompt(float progress, bool keyboard) {
         if (g_keyIcon.loaded) key = ScaleIcon(g_keyIcon, iconSize);
         const Language& language = GameLanguage();
         const int size = std::max(14, sh * 30 / 1080);
-        label = RasterText(language, language.text, size, FW_NORMAL);
+        label = RasterGameText(language.text, iconSize);
+        if (!label.w) label = RasterText(language, language.text, size, FW_NORMAL);
         if (!label.w) {
             LOG(Log_Warning, "No font for this language. Showing the prompt in English.");
             label = RasterText(kLanguages[0], kLanguages[0].text, size, FW_NORMAL);
@@ -678,12 +865,17 @@ static bool HookPauseScreen() {
     return true;
 }
 
-static const Language& GameLanguage() {
+// Null until the game has loaded its text.
+static const Language* FindLanguage() {
     const char* probe = g_getText && *g_strings ? g_getText(*g_strings, kProbeHash) : nullptr;
     if (probe)
         for (auto& l : kLanguages)
-            if (!strncmp(probe, l.probe, strlen(l.probe))) return l;
-    LOG(Log_Warning, "Game language not recognised (\"%s\"). Showing the prompt in English.", probe ? probe : "");
+            if (!strncmp(probe, l.probe, strlen(l.probe))) return &l;
+    return nullptr;
+}
+static const Language& GameLanguage() {
+    if (const Language* language = FindLanguage()) return *language;
+    LOG(Log_Warning, "Game language not recognised. Showing the prompt in English.");
     return kLanguages[0];
 }
 
@@ -721,7 +913,11 @@ static void ScriptMain() {
     LoadIcons();
     g_enabled = true;  // only take the button away once the replacement works
     LOG(Log_Info, "Ready. Pause a cutscene and hold accept to skip it.");
-    while (true) {
+    for (bool fontTried = false;;) {
+        if (const Language* language = fontTried ? nullptr : FindLanguage()) {
+            fontTried = true;
+            LoadGameFont(*language);
+        }
         HidePrompt();
         WatchSkip();
         ScriptWait(g_pendingUntil ? 0 : 100);

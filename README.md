@@ -9,3 +9,5 @@ To install, drop PauseToSkip.red in the same folder as RDR.exe, same as most Red
 
 Building:
 Built on linux with build.sh. It's a windows cross compile (`mingw-w64-gcc` on Arch), so I imagine building with MinGW on Windows should be just as simple, but it is untested.
+
+Tested using the Steam version of Red Dead Redemption running through Proton GE 11.17 (x86). Should work anywhere RedHook does, but untested. Feel free to report bugs on Github, I'm less likely to see it on Nexus. 
